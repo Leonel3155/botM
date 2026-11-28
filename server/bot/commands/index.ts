@@ -24,6 +24,7 @@ import { interaccionesCommands } from './interacciones';
 import { cumple } from './cumple';
 import { comunidadExtraCommands } from './comunidadExtra';
 import { nsfw } from './nsfw';
+import { minecraft } from './minecraft';
 import selftest from './selftest';
 import actualizar from './actualizar';
 import stress from './stress';
@@ -80,6 +81,7 @@ export async function setupCommands(bot: DiscordBot) {
     cumple,
     ...comunidadExtraCommands,
     nsfw,
+    minecraft,
     selftest,
     actualizar,
     // Diagnósticos solo para desarrollo: /stress satura las colas y /oauth-test muestra URLs internas.

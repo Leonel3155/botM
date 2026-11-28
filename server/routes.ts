@@ -33,6 +33,7 @@ import { setupCustomCommandRoutes } from "./routes/customCommands";
 import { setupRolePanelRoutes } from "./routes/rolePanels";
 import { setupShopRoutes } from "./routes/shop";
 import { setupExtrasRoutes } from "./routes/extras";
+import { setupAvisosRoutes } from "./routes/avisos";
 import { asJson, checkPanelUserCanUseChannel, isRowId } from "./routes/helpers";
 import {
   type AppSession,
@@ -189,6 +190,9 @@ export async function registerRoutes(app: Express, { sessionParser }: RegisterRo
   app.get('/health', (_req: Request, res: Response) => {
     res.send('ok');
   });
+
+  // Avisos de otras computadoras (apagones): van con su propio token, no con la sesión del panel
+  setupAvisosRoutes(app);
 
   // Escrituras desde otro sitio web: fuera (además de la cookie SameSite=Lax)
   app.use('/api', rejectCrossSiteWrites);

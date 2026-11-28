@@ -712,6 +712,19 @@ Reddit apaga su RSS público el 13 de noviembre de 2026. Para que los feeds de R
 
 Con las claves, el bot sabe de verdad qué publicación es NSFW (Reddit lo marca, también en subreddits para adultos) y se salta esas y las marcadas como spoiler. No compartas el secreto con nadie: es como una contraseña de tu app.
 
+## Servidor de Minecraft y avisos de apagón
+
+Todo esto está apagado hasta que pongas sus variables en el `.env` (ver `.env.example`, secciones "Servidor de Minecraft" y "Avisos de apagón").
+
+**Minecraft** (Java 1.7 o más nuevo, sin plugins): con `MINECRAFT_HOST` (la IP de la computadora del servidor en tu casa, p. ej. `192.168.1.60`) el bot le pregunta cada minuto cómo está, igual que la lista de servidores del juego.
+- `/minecraft` responde si está encendido, versión, jugadores y quién está conectado.
+- Con `MINECRAFT_CANAL_ID` avisa en ese canal cuando el servidor se enciende, se apaga (tras 2 minutos sin contestar) y cuando entra o sale alguien (`MINECRAFT_AVISAR_JUGADORES=0` para quitar esto último).
+- Para probar que la PC del bot llega al servidor: `Test-NetConnection 192.168.1.60 -Port 25565` en PowerShell debe decir `TcpTestSucceeded : True`. Si no, abre el puerto 25565 en el Firewall de Windows de la laptop.
+
+**Avisos de apagón:** `scripts/laptop/vigilar-luz.ps1` va en la laptop del servidor. Mira si la laptop se desconecta de la corriente y avisa en Discord "se fue la luz", "volvió la luz" y "batería baja". Puede avisar de dos formas (llena una o las dos al inicio del script):
+1. **Webhook de Discord** (recomendado): llega aunque la PC de BotM también se haya apagado con el apagón, siempre que el módem tenga luz o internet.
+2. **A BotM** (`POST /hooks/aviso` con `AVISOS_TOKEN`): sale con el bot y puede mencionar un rol (`AVISOS_ROL_ID`), pero solo si la PC de BotM sigue encendida. Para que la laptop llegue, pon `HOST=0.0.0.0` en el `.env` y permite el puerto 5000 en el Firewall de Windows.
+
 ## Actualizar BotM
 
 **Desde Discord:** usa `/actualizar ahora`. BotM baja los cambios de GitHub, instala las dependencias nuevas si hacen falta y se reinicia solo (el panel web pide iniciar sesión otra vez). Solo lo puede usar el dueño del bot, es decir, quien lo creó en Discord Developer Portal. Con `/actualizar revisar` ves qué hay de nuevo sin instalar nada.
