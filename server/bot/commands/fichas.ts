@@ -14,6 +14,7 @@ import {
 import type { DiscordBot } from '../index';
 import { economyTask, formatCoins } from '../services/economy';
 import {
+  BankError,
   FICHAS_RULES,
   OFFLINE_MESSAGE,
   RETRY_AFTER_FAILURE_MS,
@@ -21,6 +22,7 @@ import {
   UNLINKED_MESSAGE,
   bankBuy,
   bankLink,
+  bankLinkOf,
   bankMissions,
   bankPool,
   bankProgress,
@@ -98,21 +100,51 @@ export const fichasCommands = [
       if (!(await inFichasGuild(interaction))) return;
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const code = interaction.options.getString('codigo', true);
-      try {
-        const result = await bankLink(code, interaction.user.id);
-        if (!result.ok) {
-          await respond(interaction, '❌ Ese código no sirve o ya venció (duran 10 minutos). Entra al servidor, escribe `/vincular` y usa aquí el código nuevo.');
-          return;
+      const guildId = interaction.guildId!;
+      const userId = interaction.user.id;
+      const offline = '🔌 Para vincular, el servidor de Minecraft tiene que estar prendido. Inténtalo cuando esté arriba.';
+      const linkOnce = async () => {
+        try {
+          return await bankLink(code, userId);
+        } catch (error) {
+          if (error instanceof ServerOfflineError) return error.maybeApplied ? 'lost' as const : 'offline' as const;
+          throw error;
         }
-        await saveLink(interaction.guildId!, interaction.user.id, result.uuid, result.name);
-        await respond(interaction, `✅ Listo: tu cuenta quedó unida a **${result.name}**. Lo que ganes aquí (mensajes, llamadas, \`/daily\`, \`/work\`) se suma a tu saldo del servidor, y el casino de Discord usa ese mismo saldo.`);
-      } catch (error) {
-        if (error instanceof ServerOfflineError) {
-          await respond(interaction, '🔌 Para vincular, el servidor de Minecraft tiene que estar prendido. Inténtalo cuando esté arriba.');
-          return;
-        }
-        throw error;
+      };
+
+      const linked = (name: string) => `✅ Listo: tu cuenta quedó unida a **${name}**. Lo que ganes aquí (mensajes, llamadas, \`/daily\`, \`/work\`) se suma a tu saldo del servidor, y el casino de Discord usa ese mismo saldo.`;
+
+      // Si la respuesta se pierde, el mismo código se manda otra vez: si el primer intento sí vinculó, el
+      // código ya se usó y contesta CODIGO_INVALIDO, y abajo se toma el vínculo que tenga el servidor.
+      let retried = false;
+      let result = await linkOnce();
+      if (result === 'lost') {
+        retried = true;
+        await sleep(RETRY_AFTER_FAILURE_MS + 500);
+        result = await linkOnce();
       }
+      if (result === 'offline' || result === 'lost') {
+        await respond(interaction, offline);
+        return;
+      }
+      if (result.ok) {
+        await saveLink(guildId, userId, result.uuid, result.name);
+        await respond(interaction, linked(result.name));
+        return;
+      }
+
+      // Código inválido. Tras una respuesta perdida, o si el servidor tiene esta cuenta unida a un jugador que
+      // BotM no conoce, un intento anterior sí vinculó y su respuesta no llegó: se toma el vínculo del servidor.
+      const known = await getLink(guildId, userId);
+      const current = await bankLinkOf(userId).catch(() => null);
+      if (current && (retried || current.uuid !== known?.uuid)) {
+        await saveLink(guildId, userId, current.uuid, current.name);
+        await respond(interaction, retried
+          ? linked(current.name)
+          : `✅ Ese código ya se había usado: tu cuenta quedó unida a **${current.name}**. Si querías otro jugador, escribe \`/vincular\` dentro del juego y usa aquí el código nuevo.`);
+        return;
+      }
+      await respond(interaction, '❌ Ese código no sirve o ya venció (duran 10 minutos). Entra al servidor, escribe `/vincular` y usa aquí el código nuevo.');
     },
   },
 
@@ -470,25 +502,34 @@ export const fichasCommands = [
       // que BotM hace tras una falla: si ya se había cobrado, el servidor contesta REPETIDO y no cobra otra vez
       const opId = newOpId('compra');
       const buy = () => economyTask(guildId, userId, () => bankBuy(link.uuid, item!.id, opId));
+      // Un ERROR del plugin casi siempre es "no se hizo", pero también sale si su base de datos falla justo
+      // después de cobrar; por eso se trata como una respuesta perdida: la misma compra otra vez lo aclara.
       const buyOnceMore = async (): Promise<BuyResult | 'offline' | 'unknown'> => {
+        let pause: number;
         try {
           return await buy();
         } catch (error) {
-          if (!(error instanceof ServerOfflineError)) throw error;
-          if (!error.maybeApplied) return 'offline';
+          if (error instanceof ServerOfflineError) {
+            if (!error.maybeApplied) return 'offline';
+            pause = RETRY_AFTER_FAILURE_MS + 500; // tras una falla, call() espera eso antes de mandar otra vez
+          } else if (error instanceof BankError) {
+            pause = 2000;
+          } else {
+            throw error;
+          }
         }
-        await sleep(RETRY_AFTER_FAILURE_MS + 500);
+        await sleep(pause);
         try {
           return await buy();
         } catch (error) {
-          if (!(error instanceof ServerOfflineError)) throw error;
+          if (!(error instanceof ServerOfflineError) && !(error instanceof BankError)) throw error;
           return 'unknown';
         }
       };
       const result = await buyOnceMore();
       if (result === 'offline' || result === 'unknown') {
         await respond(interaction, result === 'unknown'
-          ? '⚠️ El servidor dejó de contestar a media compra y no sé si se completó. Antes de volver a comprar, revisa `/entregas` dentro del juego o tu saldo con `/balance`.'
+          ? '⚠️ No pude confirmar la compra con el servidor y no sé si se completó. Antes de volver a comprar, revisa `/entregas` dentro del juego o tu saldo con `/balance`.'
           : OFFLINE_MESSAGE, { ephemeral: true });
         return;
       }

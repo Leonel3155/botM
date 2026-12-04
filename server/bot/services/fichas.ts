@@ -353,6 +353,15 @@ export async function bankUnlink(discordId: string): Promise<void> {
   await call(`fichasbot desvincular ${discordId}`);
 }
 
+/** El jugador al que el servidor tiene unida esta cuenta de Discord (null = a ninguno). */
+export async function bankLinkOf(discordId: string): Promise<{ uuid: string; name: string } | null> {
+  const reply = await call(`fichasbot vinculo ${discordId}`);
+  if (reply.status !== 'OK') return null;
+  const [uuid, name] = reply.args;
+  assertUuid(uuid);
+  return { uuid, name: name ?? 'jugador' };
+}
+
 export interface ShopEntry {
   id: string;
   nombre: string;
@@ -686,9 +695,12 @@ export async function holdFichas(guildId: string, userId: string, uuid: string, 
   try {
     charge = await bankCharge(uuid, amount, opId, why);
   } catch (error) {
-    const notApplied = error instanceof BankError || (error instanceof ServerOfflineError && !error.maybeApplied);
-    if (notApplied) await dropHold(hold.id);
-    else abandonHold(hold.id); // no se sabe si cobró: resolveHolds lo revisa y, si cobró, lo devuelve
+    // Solo es seguro que no cobró si el comando ni llegó al servidor. Un ERROR del plugin casi siempre es
+    // "no se hizo", pero también sale si su base de datos falla justo después de mover las fichas. Ante la
+    // duda la retención queda para resolveHolds: repite el mismo cobro (REPETIDO si ya se hizo) y lo devuelve.
+    const notSent = error instanceof ServerOfflineError && !error.maybeApplied;
+    if (notSent) await dropHold(hold.id);
+    else abandonHold(hold.id);
     if (error instanceof ServerOfflineError) return { ok: false, reason: 'offline' };
     throw error;
   }
