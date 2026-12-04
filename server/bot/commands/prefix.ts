@@ -13,6 +13,9 @@ import {
 import { ECONOMY_DISABLED_MESSAGE, getGuildSettings } from '../services/guildSettings';
 import { balanceEmbed, bankEmbed, bankErrorMessage, dailyEmbed } from './economy';
 import { buildLevelEmbed, buildLevelLeaderboard } from './level';
+import { bankPool, claimFichasDaily, isFichasGuild } from '../services/fichas';
+import { lotteryStatus } from '../services/fichasCasino';
+import { NO_BANK_MESSAGE, fichasBalanceEmbed, fichasDailyEmbed, lotteryEmbed } from './fichasShared';
 
 const ECONOMY_COMMANDS = new Set(['bal', 'balance', 'daily', 'dep', 'deposit', 'with', 'withdraw', 'lot', 'lottery']);
 
@@ -95,6 +98,10 @@ export class PrefixCommandHandler {
 
   private async handleBalance(message: Message) {
     const target = message.mentions.users.first() || message.author;
+    if (isFichasGuild(message.guild!.id)) {
+      await message.reply({ embeds: [await fichasBalanceEmbed(message.guild!.id, target, message.author)] });
+      return;
+    }
     const account = target.bot ? undefined : await getAccount(message.guild!.id, target.id);
     await message.reply({ embeds: [balanceEmbed(target, account)] });
   }
@@ -102,12 +109,21 @@ export class PrefixCommandHandler {
   private async handleDaily(message: Message) {
     const guildId = message.guild!.id;
     const userId = message.author.id;
+    if (isFichasGuild(guildId)) {
+      const result = await economyTask(guildId, userId, () => claimFichasDaily(guildId, userId));
+      await message.reply({ embeds: [fichasDailyEmbed(result)] });
+      return;
+    }
     await ensureAccount(message.guild!, message.author);
     const result = await economyTask(guildId, userId, () => claimDaily(guildId, userId));
     await message.reply({ embeds: [dailyEmbed(result)] });
   }
 
   private async handleBank(message: Message, args: string[], kind: 'deposit' | 'withdraw', prefix: string) {
+    if (isFichasGuild(message.guild!.id)) {
+      await message.reply(NO_BANK_MESSAGE);
+      return;
+    }
     const command = `${prefix}${kind === 'deposit' ? 'dep' : 'with'}`;
     const request = parseAmount(args[0]);
     if (!request) {
@@ -147,6 +163,11 @@ export class PrefixCommandHandler {
   }
 
   private async handleLottery(message: Message) {
+    if (isFichasGuild(message.guild!.id)) {
+      const [status, pool] = await Promise.all([lotteryStatus(message.guild!.id, message.author.id), bankPool().catch(() => null)]);
+      await message.reply({ embeds: [lotteryEmbed(status, pool)] });
+      return;
+    }
     const account = await getAccount(message.guild!.id, message.author.id);
     const tickets = account?.lotteryTickets ?? 0;
 
@@ -172,11 +193,17 @@ export class PrefixCommandHandler {
       .setTitle('🤖 Comandos rápidos')
       .setDescription(`Prefijo actual: \`${prefix}\` · También tienes todos los comandos de barra: escribe \`/\` para verlos.`)
       .addFields(
-        {
-          name: '💰 Economía',
-          value: `\`${prefix}bal [@alguien]\` Saldo\n\`${prefix}daily\` Recompensa diaria\n\`${prefix}dep <cantidad|todo>\` Depositar\n\`${prefix}with <cantidad|todo>\` Retirar\n\`${prefix}lot\` Tus boletos`,
-          inline: true
-        },
+        isFichasGuild(message.guild!.id)
+          ? {
+            name: '🎟️ Fichas',
+            value: `\`${prefix}bal [@alguien]\` Tus fichas\n\`${prefix}daily\` Recompensa diaria\n\`${prefix}lot\` Lotería de la semana`,
+            inline: true
+          }
+          : {
+            name: '💰 Economía',
+            value: `\`${prefix}bal [@alguien]\` Saldo\n\`${prefix}daily\` Recompensa diaria\n\`${prefix}dep <cantidad|todo>\` Depositar\n\`${prefix}with <cantidad|todo>\` Retirar\n\`${prefix}lot\` Tus boletos`,
+            inline: true
+          },
         {
           name: '📊 Niveles',
           value: `\`${prefix}lv [@alguien]\` Nivel y puesto\n\`${prefix}rank [@alguien]\` Igual que lv\n\`${prefix}lb [cantidad]\` Ranking de niveles`,

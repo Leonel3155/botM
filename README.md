@@ -58,6 +58,7 @@ BotM es un bot de Discord con su propio **panel web en español** para administr
 - Comandos de administración para dar, quitar o reiniciar monedas.
 - Puedes apagar toda la economía desde el panel: los comandos avisan que está desactivada y la gente solo gana XP.
 - También se juntan boletos de lotería, pero **todavía no hay sorteos**: por ahora solo se acumulan.
+- **Fichas**: en un servidor de Discord puedes hacer que el saldo sea el del servidor de Minecraft (plugin Fichas), con lotería semanal, volados entre personas y una tienda que entrega cosas dentro del juego. Ver [Fichas](#fichas-la-economía-del-servidor-de-minecraft).
 
 ### 🔨 Moderación
 
@@ -514,6 +515,19 @@ También se apagan si desactivas la economía.
 | `/dado [cantidad]` | Tira un dado: si sale 6 ganas 6 veces lo apostado. Sin cantidad, solo por diversión. | Todos |
 | `/ruleta-rusa [camaras]` | Apuestas **toda** tu cartera. De 2 a 12 cámaras (por defecto 6): con más cámaras es más seguro pero ganas menos. | Todos |
 
+### Fichas (solo en el servidor de `FICHAS_SERVIDOR_DISCORD`)
+
+Ahí los comandos de economía y los juegos usan las fichas del servidor de Minecraft. Ver [Fichas](#fichas-la-economía-del-servidor-de-minecraft).
+
+| Comando | Qué hace | Quién |
+| --- | --- | --- |
+| `/vincular <codigo>` | Une tu cuenta de Discord con tu jugador. El código sale al escribir `/vincular` dentro del juego. | Todos |
+| `/desvincular` | Separa tu cuenta de Discord de tu jugador (tus fichas se quedan en el jugador). | Todos |
+| `/misiones` | Las 3 misiones de hoy en el servidor y cómo vas. | Todos |
+| `/coinflip <rival> <cantidad>` | Volado contra otra persona: los dos ponen lo mismo (de 10 a 500) y el ganador se lleva todo menos 5 de cada 100. | Todos |
+| `/loteria ver` · `/loteria comprar [cantidad]` | Lotería semanal: boletos de 25, hasta 10 por persona; el domingo a las 8 PM sale uno y su dueño se lleva 90 de cada 100 fichas juntadas. | Todos |
+| `/tienda-juego` · `/comprar-juego <articulo>` | Lo que se compra con fichas y te llega dentro del juego (si no estás conectado, al entrar usa `/entregas`). | Todos |
+
 ### Moderación
 
 Además del permiso de Discord, el bot pide que quien lo usa tenga un rol llamado **Moderador**, **Admin** o **Staff**, o algún permiso de moderación.
@@ -724,6 +738,17 @@ Todo esto está apagado hasta que pongas sus variables en el `.env` (ver `.env.e
 **Avisos de apagón:** `scripts/laptop/vigilar-luz.ps1` va en la laptop del servidor. Mira si la laptop se desconecta de la corriente y avisa en Discord "se fue la luz", "volvió la luz" y "batería baja". Puede avisar de dos formas (llena una o las dos al inicio del script):
 1. **Webhook de Discord** (recomendado): llega aunque la PC de BotM también se haya apagado con el apagón, siempre que el módem tenga luz o internet.
 2. **A BotM** (`POST /hooks/aviso` con `AVISOS_TOKEN`): sale con el bot y puede mencionar un rol (`AVISOS_ROL_ID`), pero solo si la PC de BotM sigue encendida. Para que la laptop llegue, pon `HOST=0.0.0.0` en el `.env` y permite el puerto 5000 en el Firewall de Windows.
+
+### Fichas: la economía del servidor de Minecraft
+
+Con `FICHAS_SERVIDOR_DISCORD`, en ese servidor de Discord el saldo deja de vivir en BotM: es el del servidor de Minecraft (plugin Fichas, que se instala en el servidor). BotM lo lee y lo mueve por RCON con los comandos de consola `fichasbot`. Los demás servidores de Discord siguen con la economía normal.
+- Cada quien une su cuenta: dentro del juego escribe `/vincular` y en Discord usa `/vincular <código>`. Sin vincular se puede platicar, pero no ganar ni gastar fichas.
+- **Se gana:** 2 fichas por mensaje (uno por minuto, hasta 60 al día; no cuentan los repetidos, los de menos de 5 letras ni los del canal `FICHAS_CANAL_COMANDOS`), 5 por cada 10 minutos en llamada con alguien más (hasta 90 al día), `/daily` (50 el primer día y +10 por cada día seguido, hasta 150; el día cambia a medianoche, hora del centro de México) y `/work` (de 20 a 40, cinco veces al día).
+- **Se gasta:** en el casino (máximo 500 por apuesta; 2 de cada 100 fichas apostadas van al pozo, que se lleva quien saque tres 7 en `/slots`), `/coinflip`, `/loteria`, `/give`, la tienda del panel (`/comprar`) y `/comprar-juego`.
+- Ahí no existen `/crime`, `/rob`, `/slut`, `/deposit` ni `/withdraw` (las fichas no se pueden robar).
+- Si el servidor de Minecraft está apagado, lo ganado espera y se suma solo cuando vuelve; el casino y las tiendas esperan. Si se cobra algo y la respuesta se pierde, BotM lo revisa solo y lo devuelve: nunca cobra ni paga dos veces.
+- El domingo a las 8 PM (hora del centro de México) se sortea la lotería y se publica el resumen de la semana del casino en `FICHAS_CANAL_CASINO`.
+- **Configuración:** si BotM corre en la misma computadora que el servidor, basta con `MINECRAFT_CARPETA`: BotM lee el puerto y la contraseña de RCON de `server.properties` (necesita `enable-rcon=true`), así la contraseña no se copia a ningún otro lado. Si corre en otra computadora, usa `MINECRAFT_RCON_HOST`, `MINECRAFT_RCON_PUERTO` y `MINECRAFT_RCON_CONTRASENA`, y nunca abras el puerto de RCON a internet.
 
 ## Actualizar BotM
 
