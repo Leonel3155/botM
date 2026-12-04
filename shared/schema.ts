@@ -270,6 +270,11 @@ export const pendingBets = pgTable("pending_bets", {
   userId: varchar("user_id").notNull(),
   amount: decimal("amount", { precision: 15, scale: 2 }).notNull(),
   createdAt: timestamp("created_at").notNull(),
+  // Solo con Fichas: el cobro hecho en el servidor de Minecraft (su op_id, el jugador y el motivo),
+  // para poder devolverlo sin cobrar dos veces si BotM se apaga a medias
+  opId: varchar("op_id", { length: 64 }),
+  uuid: varchar("uuid", { length: 36 }),
+  reason: text("reason"),
 });
 
 // Comandos personalizados: el bot responde a "<prefijo><name>" con `response` (máx. 50 por servidor)
@@ -338,6 +343,96 @@ export const shopInventory = pgTable("shop_inventory", {
 
 export type RolePanel = typeof rolePanels.$inferSelect;
 export type ShopItem = typeof shopItems.$inferSelect;
+
+// ===== Fichas: el saldo vive en el servidor de Minecraft (plugin Fichas) =====
+// Solo se usan en el servidor de Discord puesto en FICHAS_SERVIDOR_DISCORD. Ahí BotM no guarda saldos:
+// los pide y los mueve en el servidor por RCON. Estas tablas guardan lo que BotM necesita para eso.
+
+// Cuenta de Discord ↔ jugador de Minecraft (se crea con /vincular)
+export const minecraftLinks = pgTable("minecraft_links", {
+  guildId: varchar("guild_id").notNull(),
+  userId: varchar("user_id").notNull(), // Discord
+  uuid: varchar("uuid", { length: 36 }).notNull(),
+  playerName: text("player_name").notNull(),
+  linkedAt: timestamp("linked_at").notNull().default(sql`now()`),
+}, (table) => [
+  primaryKey({ columns: [table.guildId, table.userId] }),
+  unique("minecraft_links_guild_uuid_unique").on(table.guildId, table.uuid),
+]);
+
+// Fichas por entregar en el servidor (lo ganado en Discord, premios, el pozo). Se borran al confirmarse;
+// si el servidor está apagado esperan aquí. op_id viaja al servidor, que no aplica dos veces el mismo.
+export const fichasOutbox = pgTable("fichas_outbox", {
+  opId: varchar("op_id", { length: 64 }).primaryKey(),
+  guildId: varchar("guild_id").notNull(),
+  userId: varchar("user_id"), // Discord; null en los aportes al pozo
+  uuid: varchar("uuid", { length: 36 }), // null en los aportes al pozo
+  kind: text("kind").notNull(), // 'dar' (fichas a un jugador) | 'pozo' (aporte al pozo) | 'premio_pozo' (el pozo entero a un jugador)
+  amount: integer("amount").notNull(),
+  reason: text("reason").notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  lastError: text("last_error"),
+  createdAt: timestamp("created_at").notNull().default(sql`now()`),
+});
+
+// Contadores de cada día (hora del centro de México) para los topes de lo que se gana en Discord
+export const fichasDaily = pgTable("fichas_daily", {
+  guildId: varchar("guild_id").notNull(),
+  userId: varchar("user_id").notNull(),
+  day: varchar("day", { length: 10 }).notNull(), // AAAA-MM-DD
+  messageCoins: integer("message_coins").notNull().default(0),
+  voiceMinutes: integer("voice_minutes").notNull().default(0),
+  voiceCoins: integer("voice_coins").notNull().default(0),
+  workCount: integer("work_count").notNull().default(0),
+  lastMessage: text("last_message"), // el último mensaje que pagó, para no contar repetidos
+}, (table) => [
+  primaryKey({ columns: [table.guildId, table.userId, table.day] }),
+]);
+
+// Racha de /daily por días del calendario
+export const fichasStreaks = pgTable("fichas_streaks", {
+  guildId: varchar("guild_id").notNull(),
+  userId: varchar("user_id").notNull(),
+  lastDay: varchar("last_day", { length: 10 }).notNull(),
+  streak: integer("streak").notNull().default(0),
+}, (table) => [
+  primaryKey({ columns: [table.guildId, table.userId] }),
+]);
+
+// Boletos de la lotería. week = fecha (AAAA-MM-DD) del domingo del sorteo; uuid = el jugador al que se le
+// paga si gana (el de su última compra)
+export const fichasLottery = pgTable("fichas_lottery", {
+  guildId: varchar("guild_id").notNull(),
+  week: varchar("week", { length: 10 }).notNull(),
+  userId: varchar("user_id").notNull(),
+  uuid: varchar("uuid", { length: 36 }).notNull(),
+  tickets: integer("tickets").notNull().default(0),
+}, (table) => [
+  primaryKey({ columns: [table.guildId, table.week, table.userId] }),
+]);
+
+// Lo apostado y lo ganado o perdido en el casino de Discord cada semana (para el ranking del domingo)
+export const fichasCasinoWeek = pgTable("fichas_casino_week", {
+  guildId: varchar("guild_id").notNull(),
+  week: varchar("week", { length: 10 }).notNull(),
+  userId: varchar("user_id").notNull(),
+  wagered: integer("wagered").notNull().default(0),
+  net: integer("net").notNull().default(0),
+}, (table) => [
+  primaryKey({ columns: [table.guildId, table.week, table.userId] }),
+]);
+
+// Sorteos y rankings del domingo ya hechos, para no repetirlos si BotM se reinicia
+export const fichasWeeklyRuns = pgTable("fichas_weekly_runs", {
+  guildId: varchar("guild_id").notNull(),
+  week: varchar("week", { length: 10 }).notNull(),
+  doneAt: timestamp("done_at").notNull().default(sql`now()`),
+  summary: jsonb("summary"),
+}, (table) => [
+  primaryKey({ columns: [table.guildId, table.week] }),
+]);
+
+export type MinecraftLink = typeof minecraftLinks.$inferSelect;
 
 // ===== Funciones extra (diversión y moderación automática) =====
 

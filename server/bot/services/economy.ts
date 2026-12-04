@@ -1,10 +1,28 @@
-import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import type { Guild, User } from 'discord.js';
 import { db } from '../../db';
 import { storage } from '../../storage';
 import { pendingBets, userEconomy, userLevels } from '@shared/schema';
 import { globalQueue, economyQueueFor } from './queues';
 import { lockForUser } from './locks';
+import {
+  FICHAS_RULES,
+  OFFLINE_MESSAGE,
+  ServerOfflineError,
+  UNLINKED_MESSAGE,
+  bankBalance,
+  fichasEnabled,
+  getLink,
+  holdFichas,
+  isFichasGuild,
+  poolShareOf,
+  queuePool,
+  recordCasino,
+  refundHold,
+  resolveHolds,
+  settleHolds,
+  type Credit,
+} from './fichas';
 
 // ===== Reglas generales =====
 // Todos los cambios de saldo pasan por aquí: cada operación bloquea la fila del usuario
@@ -37,6 +55,8 @@ function clampCoins(n: number): number {
 
 export function formatCoins(n: number): string {
   const value = Math.floor(n);
+  // Con las Fichas activas, el saldo es el del servidor de Minecraft y se llaman "fichas"
+  if (fichasEnabled()) return `${value.toLocaleString('es-MX')} ${Math.abs(value) === 1 ? 'ficha' : 'fichas'}`;
   return `${value.toLocaleString('es-MX')} ${Math.abs(value) === 1 ? 'moneda' : 'monedas'}`;
 }
 
@@ -280,7 +300,28 @@ export function withdraw(guildId: string, userId: string, request: AmountRequest
 
 export type TransferResult =
   | { ok: true; fromBalance: number }
-  | { ok: false; reason: 'insufficient' | 'receiver_full'; available: number };
+  | { ok: false; reason: 'insufficient' | 'receiver_full'; available: number }
+  // Solo con Fichas: alguno sin vincular, o el servidor de Minecraft apagado
+  | { ok: false; reason: 'unlinked_from' | 'unlinked_to' | 'offline'; available: 0 };
+
+// Con Fichas: se retiene lo del que da y, en la misma transacción que cierra la retención, se apunta lo
+// del que recibe (si el servidor se apaga justo en medio, espera en fichas_outbox y llega solo).
+async function fichasTransfer(guildId: string, fromId: string, toId: string, amount: number): Promise<TransferResult> {
+  const [from, to] = await Promise.all([getLink(guildId, fromId), getLink(guildId, toId)]);
+  if (!from) return { ok: false, reason: 'unlinked_from', available: 0 };
+  if (!to) return { ok: false, reason: 'unlinked_to', available: 0 };
+  const hold = await holdFichas(guildId, fromId, from.uuid, amount, `Regalo a ${to.playerName}`);
+  if (!hold.ok) {
+    if (hold.reason === 'offline') return { ok: false, reason: 'offline', available: 0 };
+    if (hold.reason === 'no_account') return { ok: false, reason: 'unlinked_from', available: 0 };
+    return { ok: false, reason: 'insufficient', available: hold.balance };
+  }
+  const settled = await settleHolds([hold.holdId], [
+    { guildId, userId: toId, uuid: to.uuid, amount, reason: `Regalo de ${from.playerName}` },
+  ]);
+  if (!settled) throw new Error('fichasTransfer: la retención del regalo ya no estaba');
+  return { ok: true, fromBalance: hold.balance };
+}
 
 // Bloquea dos cuentas siempre en el mismo orden para que nunca se bloqueen mutuamente
 async function lockPair(tx: Tx, guildId: string, a: string, b: string): Promise<[EconomyRow, EconomyRow]> {
@@ -296,6 +337,7 @@ async function lockPair(tx: Tx, guildId: string, a: string, b: string): Promise<
 
 export async function transfer(guildId: string, fromId: string, toId: string, amount: number): Promise<TransferResult> {
   if (fromId === toId) throw new Error('transfer: origen y destino iguales');
+  if (isFichasGuild(guildId)) return fichasTransfer(guildId, fromId, toId, amount);
   return db.transaction(async (tx) => {
     const [from, to] = await lockPair(tx, guildId, fromId, toId);
     const fromBalance = toCoins(from.balance);
@@ -412,19 +454,106 @@ export async function attemptRob(guildId: string, robberId: string, targetId: st
 
 // ===== Apuestas =====
 
+export type BetFailure =
+  | { ok: false; reason: 'empty' | 'insufficient' | 'min' | 'max'; available: number; min?: number; max?: number }
+  // Solo con Fichas: sin vincular, o el servidor de Minecraft apagado
+  | { ok: false; reason: 'unlinked' | 'offline'; available: 0; min?: undefined; max?: undefined };
+
+// balance = saldo al terminar. Con Fichas puede ser null: el premio quedó apuntado y se suma en cuanto
+// el servidor conteste. pool = lo que se ganó del pozo con Fichas (null si todavía no se entrega).
 export type BetResult<T> =
-  | { ok: true; bet: number; payout: number; net: number; balance: number; info: T }
-  | { ok: false; reason: 'empty' | 'insufficient' | 'min'; available: number; min?: number };
+  | { ok: true; bet: number; payout: number; net: number; balance: number | null; pool?: number | null; info: T }
+  | BetFailure;
+
+// jackpot = true: además del pago, se lleva el pozo entero (solo con Fichas)
+export type BetOutcome<T> = { payout: number; info: T; jackpot?: boolean };
+
+type FichasStake = { ok: true; uuid: string; bet: number; balance: number; holdId: string };
+
+// Con Fichas: retiene la apuesta en el servidor. "todo" apuesta lo que tengas, hasta el máximo por apuesta.
+async function fichasStake(guildId: string, userId: string, request: AmountRequest, minBet: number, game: string):
+  Promise<FichasStake | BetFailure> {
+  const link = await getLink(guildId, userId);
+  if (!link) return { ok: false, reason: 'unlinked', available: 0 };
+  let bet: number;
+  if (request.all) {
+    let balance: number | null;
+    try {
+      balance = await bankBalance(link.uuid);
+    } catch (error) {
+      if (error instanceof ServerOfflineError) return { ok: false, reason: 'offline', available: 0 };
+      throw error;
+    }
+    if (balance === null) return { ok: false, reason: 'unlinked', available: 0 };
+    if (balance <= 0) return { ok: false, reason: 'empty', available: 0 };
+    bet = Math.min(balance, FICHAS_RULES.maxBet);
+  } else {
+    bet = request.amount;
+  }
+  if (bet > FICHAS_RULES.maxBet) return { ok: false, reason: 'max', available: 0, max: FICHAS_RULES.maxBet };
+  if (bet < minBet) return { ok: false, reason: 'min', available: request.all ? bet : 0, min: minBet };
+
+  const hold = await holdFichas(guildId, userId, link.uuid, bet, `Apuesta: ${game}`);
+  if (hold.ok) return { ok: true, uuid: link.uuid, bet, balance: hold.balance, holdId: hold.holdId };
+  if (hold.reason === 'offline') return { ok: false, reason: 'offline', available: 0 };
+  if (hold.reason === 'no_account') return { ok: false, reason: 'unlinked', available: 0 };
+  return { ok: false, reason: hold.balance <= 0 ? 'empty' : 'insufficient', available: hold.balance };
+}
+
+/** Después de cada apuesta con Fichas: 2 de cada 100 al pozo y el resultado al ranking semanal. */
+function afterFichasBet(guildId: string, userId: string, bet: number, net: number, game: string): void {
+  queuePool(guildId, poolShareOf(bet), `Pozo: ${game}`).catch((error) => console.error('[FICHAS] No pude apuntar el aporte al pozo:', error));
+  void recordCasino(guildId, userId, bet, net);
+}
+
+async function playFichasBet<T>(
+  guildId: string,
+  userId: string,
+  request: AmountRequest,
+  resolve: (bet: number) => BetOutcome<T>,
+  minBet: number,
+  game: string
+): Promise<BetResult<T>> {
+  const stake = await fichasStake(guildId, userId, request, minBet, game);
+  if (!stake.ok) return stake;
+  let outcome: BetOutcome<T>;
+  try {
+    outcome = resolve(stake.bet);
+  } catch (error) {
+    // Un error del juego no puede quedarse con la apuesta
+    await refundHold(stake.holdId);
+    throw error;
+  }
+  const payout = Math.max(Math.floor(outcome.payout), 0);
+  const credits: Credit[] = [{ guildId, userId, uuid: stake.uuid, amount: payout, reason: `Premio: ${game}` }];
+  if (outcome.jackpot) credits.push({ guildId, userId, uuid: stake.uuid, amount: 0, reason: `Pozo: ${game}`, kind: 'premio_pozo' });
+  // Borra la retención y apunta el premio juntos; si algo falla aquí, resolveHolds devuelve la apuesta
+  const settled = await settleHolds([stake.holdId], credits);
+  if (!settled) throw new Error(`${game}: la apuesta retenida ya no estaba`);
+
+  // El saldo final es el de la última entrega (el premio del pozo va después del pago). Si alguna quedó
+  // pendiente, el saldo que diga el servidor todavía no la incluye: mejor no mostrarlo.
+  const { deliveries } = settled;
+  const last = deliveries[deliveries.length - 1];
+  const balance = deliveries.some((d) => d.status === 'queued') ? null : last?.status === 'paid' ? last.balance : stake.balance;
+  const pool = outcome.jackpot ? (last?.status === 'paid' ? last.prize ?? 0 : null) : undefined;
+  const net = payout - stake.bet;
+  afterFichasBet(guildId, userId, stake.bet, net + (pool ?? 0), game);
+  return { ok: true, bet: stake.bet, payout, net, balance, pool, info: outcome.info };
+}
 
 // Juego instantáneo: cobra la apuesta y paga el premio en la misma transacción.
 // resolve recibe la apuesta y devuelve cuánto se le entrega al jugador (0 = pierde todo).
+// game es el nombre que queda en el registro del servidor cuando se juega con Fichas.
 export async function playInstantBet<T>(
   guildId: string,
   userId: string,
   request: AmountRequest,
-  resolve: (bet: number) => { payout: number; info: T },
-  minBet = 1
+  resolve: (bet: number) => BetOutcome<T>,
+  minBet = 1,
+  game = 'Casino'
 ): Promise<BetResult<T>> {
+  if (isFichasGuild(guildId)) return playFichasBet(guildId, userId, request, resolve, minBet, game);
   return db.transaction(async (tx) => {
     const row = await lockAccount(tx, guildId, userId);
     const wallet = toCoins(row.balance);
@@ -451,10 +580,16 @@ export async function playInstantBet<T>(
 
 // Juegos con varios pasos (blackjack): primero se retiene la apuesta…
 // La retención queda apuntada en pending_bets en la misma transacción: si el bot se apaga a mitad
-// de la partida, refundPendingBets la devuelve a la cartera al volver.
-export async function holdBet(guildId: string, userId: string, request: AmountRequest): Promise<
-  { ok: true; bet: number; balance: number; holdId: string } | { ok: false; reason: 'empty' | 'insufficient'; available: number }
+// de la partida, refundPendingBets la devuelve a la cartera al volver. Con Fichas se retiene en el
+// servidor de Minecraft (ver holdFichas).
+export async function holdBet(guildId: string, userId: string, request: AmountRequest, game = 'Blackjack'): Promise<
+  { ok: true; bet: number; balance: number; holdId: string } | BetFailure
 > {
+  if (isFichasGuild(guildId)) {
+    const stake = await fichasStake(guildId, userId, request, 1, game);
+    if (!stake.ok) return stake;
+    return { ok: true, bet: stake.bet, balance: stake.balance, holdId: stake.holdId };
+  }
   return db.transaction(async (tx) => {
     const row = await lockAccount(tx, guildId, userId);
     const wallet = toCoins(row.balance);
@@ -477,7 +612,8 @@ const BOOTED_AT = new Date();
 export async function refundPendingBets(): Promise<void> {
   let holds: (typeof pendingBets.$inferSelect)[];
   try {
-    holds = await db.select().from(pendingBets).where(lt(pendingBets.createdAt, BOOTED_AT));
+    // Las de Fichas (con op_id) las revisa resolveFichasHolds con el servidor de Minecraft
+    holds = await db.select().from(pendingBets).where(and(lt(pendingBets.createdAt, BOOTED_AT), isNull(pendingBets.opId)));
   } catch (error) {
     console.error('[ECONOMÍA] No se pudieron revisar las apuestas pendientes:', error);
     return;
@@ -501,6 +637,15 @@ export async function refundPendingBets(): Promise<void> {
       console.error(`[ECONOMÍA] No se pudo devolver la apuesta pendiente ${hold.id}:`, error);
     }
   }
+  await resolveFichasHolds();
+}
+
+/**
+ * Con Fichas: cierra las fichas retenidas que quedaron a medias (BotM se apagó o el servidor no contestó).
+ * Corre al arrancar y cada minuto desde el programador; si el servidor está apagado, espera.
+ */
+export function resolveFichasHolds(): Promise<void> {
+  return resolveHolds((guildId, userId, fn) => economyTask(guildId, userId, fn), BOOTED_AT);
 }
 
 // Falla al pagar una apuesta retenida. safeToRetry = true solo cuando es seguro que no se guardó nada.
@@ -517,12 +662,22 @@ function isStatementRejected(error: unknown): boolean {
   return !!e && e.severity === 'ERROR' && typeof e.code === 'string';
 }
 
-// …y al terminar se paga lo que corresponda (0 si perdió). Devuelve el saldo final.
+// …y al terminar se paga lo que corresponda (0 si perdió). Devuelve el saldo final; con Fichas puede ser
+// null (el pago quedó apuntado y llega en cuanto el servidor conteste).
 // Si falla lanza SettleError, que dice si se puede reintentar sin riesgo de pagar dos veces:
 //  - si el cuerpo de la transacción no terminó, nunca se envió COMMIT (drizzle hace ROLLBACK): no se aplicó;
 //  - si el cuerpo terminó, el fallo vino del COMMIT: solo es seguro si PostgreSQL lo rechazó con un ERROR.
 //    Un corte de conexión en ese momento deja la duda (pudo confirmarse), así que no se reintenta.
-export async function settleBet(guildId: string, userId: string, bet: number, payout: number, holdId?: string): Promise<number> {
+// options.refund = true: es una devolución (la partida se cortó), no una apuesta jugada.
+export async function settleBet(
+  guildId: string,
+  userId: string,
+  bet: number,
+  payout: number,
+  holdId?: string,
+  options: { refund?: boolean; game?: string } = {}
+): Promise<number | null> {
+  if (holdId && isFichasGuild(guildId)) return settleFichasBet(guildId, userId, bet, payout, holdId, options);
   let bodyDone = false;
   try {
     return await db.transaction(async (tx) => {
@@ -543,6 +698,44 @@ export async function settleBet(guildId: string, userId: string, bet: number, pa
     });
   } catch (error) {
     throw new SettleError(!bodyDone || isStatementRejected(error), error);
+  }
+}
+
+async function settleFichasBet(
+  guildId: string,
+  userId: string,
+  bet: number,
+  payout: number,
+  holdId: string,
+  { refund = false, game = 'Blackjack' }: { refund?: boolean; game?: string }
+): Promise<number | null> {
+  const paid = Math.max(Math.floor(payout), 0);
+  let bodyDone = false;
+  let uuid: string;
+  let deliveries;
+  try {
+    const [hold] = await db.select({ uuid: pendingBets.uuid }).from(pendingBets).where(eq(pendingBets.id, holdId)).limit(1);
+    if (!hold?.uuid) throw new Error('settleBet: la apuesta retenida ya no está');
+    uuid = hold.uuid;
+    const settled = await settleHolds(
+      [holdId],
+      [{ guildId, userId, uuid, amount: paid, reason: refund ? `Devolucion: ${game}` : `Premio: ${game}` }],
+      async () => { bodyDone = true; }
+    );
+    if (!settled) throw new Error('settleBet: la apuesta retenida ya no está');
+    deliveries = settled.deliveries;
+  } catch (error) {
+    throw new SettleError(!bodyDone || isStatementRejected(error), error);
+  }
+
+  if (!refund) afterFichasBet(guildId, userId, bet, paid - bet, game);
+  const delivery = deliveries[0];
+  if (delivery) return delivery.status === 'paid' ? delivery.balance : null;
+  // Perdió: no hubo pago, así que se pregunta el saldo
+  try {
+    return await bankBalance(uuid);
+  } catch {
+    return null;
   }
 }
 
@@ -571,6 +764,7 @@ export async function spendFromWallet<T>(
   cost: number,
   apply: (tx: Tx) => Promise<T>
 ): Promise<PurchaseResult<T>> {
+  if (isFichasGuild(guildId)) return spendFichas(guildId, userId, cost, apply);
   try {
     return await db.transaction(async (tx) => {
       const row = await lockAccount(tx, guildId, userId);
@@ -581,6 +775,29 @@ export async function spendFromWallet<T>(
       return { ok: true as const, balance: wallet - cost, info };
     });
   } catch (error) {
+    if (error instanceof PurchaseRejected) return { ok: false, reason: 'rejected', message: error.message };
+    throw error;
+  }
+}
+
+// Con Fichas: se retiene el precio en el servidor y la compra se aplica en la misma transacción que cierra
+// la retención. Si la compra falla, se devuelve lo cobrado.
+async function spendFichas<T>(guildId: string, userId: string, cost: number, apply: (tx: Tx) => Promise<T>): Promise<PurchaseResult<T>> {
+  const link = await getLink(guildId, userId);
+  if (!link) return { ok: false, reason: 'rejected', message: UNLINKED_MESSAGE };
+  const hold = await holdFichas(guildId, userId, link.uuid, cost, 'Tienda de Discord');
+  if (!hold.ok) {
+    if (hold.reason === 'insufficient') return { ok: false, reason: 'insufficient', available: hold.balance };
+    if (hold.reason === 'offline') return { ok: false, reason: 'rejected', message: OFFLINE_MESSAGE };
+    return { ok: false, reason: 'rejected', message: '❌ El servidor de Minecraft no encuentra a tu jugador. Vuelve a vincular tu cuenta con `/vincular`.' };
+  }
+  try {
+    const settled = await settleHolds([hold.holdId], [], apply);
+    if (!settled) throw new Error('spendFromWallet: la retención de la compra ya no estaba');
+    return { ok: true, balance: hold.balance, info: settled.info as T };
+  } catch (error) {
+    // La compra no se aplicó: se devuelve lo cobrado (si esto también falla, resolveHolds lo devuelve)
+    await refundHold(hold.holdId).catch((refundError) => console.error('[FICHAS] No pude devolver una compra cancelada; se devolverá sola:', refundError));
     if (error instanceof PurchaseRejected) return { ok: false, reason: 'rejected', message: error.message };
     throw error;
   }

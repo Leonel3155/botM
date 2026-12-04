@@ -9,6 +9,7 @@ import { handleStarReaction } from '../services/starboard';
 import { sendServerLog } from '../services/serverLog';
 import { truncate } from '../services/channels';
 import { MESSAGE_XP_MAX, MESSAGE_XP_MIN, PRESTIGE_MIN_LEVEL, awardXp, levelUpReward, prestigeMultiplier } from '../services/levels';
+import { isFichasGuild, rewardMessage } from '../services/fichas';
 
 // Tiempo mínimo entre mensajes que dan XP/monedas (evita farmear con spam)
 const XP_COOLDOWN_MS = 60_000;
@@ -78,11 +79,17 @@ export function setupEvents(bot: DiscordBot) {
 
       // Monedas y boletos por participar (escalan con el nivel), más los premios de subir de nivel.
       // Si la economía está apagada desde el panel, solo se gana XP.
+      // Con Fichas: 2 fichas por mensaje (uno por minuto, hasta 60 al día) y nada más; ni boletos ni
+      // premios por nivel, para que las fichas no se inflen.
       const settings = await getGuildSettings(guildId);
       const economyOn = settings?.economyEnabled !== false;
-      const lucky = economyOn && Math.random() < LUCKY_CHANCE;
-      const reward = leveledUp ? levelUpReward(level) : { coins: 0, tickets: 0 };
-      if (economyOn) {
+      const fichas = isFichasGuild(guildId);
+      const lucky = economyOn && !fichas && Math.random() < LUCKY_CHANCE;
+      const reward = leveledUp && !fichas ? levelUpReward(level) : { coins: 0, tickets: 0 };
+      if (economyOn && fichas) {
+        await rewardMessage(guildId, userId, message.content, message.channelId)
+          .catch((error) => console.error('[FICHAS] No pude pagar un mensaje:', error));
+      } else if (economyOn) {
         const coinGain = Math.floor(Math.random() * (level * 3)) + level;
         const ticketGain = Math.random() < 0.1 ? 2 : 1;
         await grantActivityRewards(
@@ -102,7 +109,7 @@ export function setupEvents(bot: DiscordBot) {
 
       if (leveledUp) {
         const ticketsText = `${reward.tickets} ${reward.tickets === 1 ? 'boleto' : 'boletos'}`;
-        const rewardText = economyOn ? `\n💰 +${formatCoins(reward.coins)} • 🎫 +${ticketsText}` : '';
+        const rewardText = economyOn && !fichas ? `\n💰 +${formatCoins(reward.coins)} • 🎫 +${ticketsText}` : '';
         await message.channel.send({
           content: `🎉 ¡<@${userId}> subió al nivel **${level}**!${milestoneText(level)}${rewardText}${luckyText}`,
           allowedMentions: { users: [userId] },

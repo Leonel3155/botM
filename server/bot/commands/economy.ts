@@ -2,6 +2,7 @@ import { SlashCommandBuilder, ChatInputCommandInteraction, EmbedBuilder, Message
 import { DiscordBot } from '../index';
 import {
   AMOUNT_HINT,
+  AmountRequest,
   BankResult,
   DailyResult,
   EconomyRow,
@@ -28,6 +29,31 @@ import {
   withdraw,
 } from '../services/economy';
 import { ADMIN_ONLY, discordRelativeTime, isAdmin, resolveGuild, respond } from '../utils/interactions';
+import {
+  OFFLINE_MESSAGE,
+  ServerOfflineError,
+  UNLINKED_MESSAGE,
+  bankBalance,
+  bankPool,
+  bankTop,
+  claimFichasDaily,
+  countLinks,
+  doFichasWork,
+  getLink,
+  holdFichas,
+  isFichasGuild,
+  pendingTotals,
+  queueCredit,
+  settleHolds,
+} from '../services/fichas';
+import {
+  DISABLED_WITH_FICHAS,
+  NO_BANK_MESSAGE,
+  fichasBalanceEmbed,
+  fichasDailyEmbed,
+  fichasLeaderboard,
+  fichasWorkEmbed,
+} from './fichasShared';
 
 // ===== Mensajes compartidos con los comandos de prefijo (&bal, &daily, &dep, &with) =====
 
@@ -111,10 +137,20 @@ export function bankErrorMessage(kind: 'deposit' | 'withdraw', result: Extract<B
   }
 }
 
-function insufficientMessage(available: number): string {
+function insufficientMessage(available: number, guildId?: string | null): string {
+  if (isFichasGuild(guildId)) {
+    return available <= 0 ? '❌ No tienes fichas.' : `❌ No te alcanza: tienes ${formatCoins(available)}.`;
+  }
   return available <= 0
     ? '❌ No tienes monedas en la cartera. Usa `/daily` o `/work` para conseguir algunas.'
     : `❌ No te alcanza: en la cartera tienes ${formatCoins(available)}.`;
+}
+
+/** Con Fichas, /crime, /rob, /slut, /deposit y /withdraw no existen: avisa y devuelve true. */
+async function blockedWithFichas(interaction: ChatInputCommandInteraction, message = DISABLED_WITH_FICHAS): Promise<boolean> {
+  if (!isFichasGuild(interaction.guildId)) return false;
+  await respond(interaction, message, { ephemeral: true });
+  return true;
 }
 
 function cooldownEmbed(title: string, retryInMs: number): EmbedBuilder {
@@ -155,6 +191,10 @@ export const economyCommands = [
       const isSelf = target.id === interaction.user.id;
 
       await interaction.deferReply({ flags: isSelf ? undefined : MessageFlags.Ephemeral });
+      if (isFichasGuild(interaction.guildId)) {
+        await interaction.editReply({ embeds: [await fichasBalanceEmbed(interaction.guildId!, target, interaction.user)] });
+        return;
+      }
       const account = target.bot ? undefined : await getAccount(interaction.guildId!, target.id);
       await interaction.editReply({ embeds: [balanceEmbed(target, account, interaction.user)] });
     }
@@ -169,6 +209,12 @@ export const economyCommands = [
       await interaction.deferReply();
       const guildId = interaction.guildId!;
       const userId = interaction.user.id;
+
+      if (isFichasGuild(guildId)) {
+        const result = await economyTask(guildId, userId, () => claimFichasDaily(guildId, userId));
+        await respond(interaction, { embeds: [fichasDailyEmbed(result)] }, { ephemeral: !result.ok });
+        return;
+      }
 
       await ensureAccount(await resolveGuild(interaction), interaction.user);
       const result = await economyTask(guildId, userId, () => claimDaily(guildId, userId));
@@ -201,6 +247,12 @@ export const economyCommands = [
       const userId = interaction.user.id;
 
       await interaction.deferReply();
+      if (isFichasGuild(guildId)) {
+        // Con Fichas todos los trabajos pagan de 20 a 40, hasta 5 veces al día
+        const result = await economyTask(guildId, userId, () => doFichasWork(guildId, userId, job.name));
+        await respond(interaction, { embeds: [fichasWorkEmbed(result, job)] }, { ephemeral: !result.ok });
+        return;
+      }
       await ensureAccount(await resolveGuild(interaction), interaction.user);
 
       const result = await economyTask(guildId, userId, () => runTimedAction(guildId, userId, 'work', () => ({
@@ -238,6 +290,7 @@ export const economyCommands = [
       ),
 
     async execute(interaction: ChatInputCommandInteraction, bot: DiscordBot) {
+      if (await blockedWithFichas(interaction, NO_BANK_MESSAGE)) return;
       const request = parseAmount(interaction.options.getString('cantidad', true));
       if (!request) {
         await respond(interaction, `❌ Cantidad no válida. ${AMOUNT_HINT}`, { ephemeral: true });
@@ -269,6 +322,7 @@ export const economyCommands = [
       ),
 
     async execute(interaction: ChatInputCommandInteraction, bot: DiscordBot) {
+      if (await blockedWithFichas(interaction, NO_BANK_MESSAGE)) return;
       const request = parseAmount(interaction.options.getString('cantidad', true));
       if (!request) {
         await respond(interaction, `❌ Cantidad no válida. ${AMOUNT_HINT}`, { ephemeral: true });
@@ -295,6 +349,7 @@ export const economyCommands = [
       .setDescription('🔫 Arriesga el 20 % de tu cartera en un crimen (50 % de salir bien, cada 2 horas)'),
 
     async execute(interaction: ChatInputCommandInteraction, bot: DiscordBot) {
+      if (await blockedWithFichas(interaction)) return;
       const guildId = interaction.guildId!;
       const userId = interaction.user.id;
 
@@ -381,9 +436,14 @@ export const economyCommands = [
 
       const result = await economyTask(guildId, from.id, () => transfer(guildId, from.id, to.id, amount));
       if (!result.ok) {
-        const message = result.reason === 'insufficient'
-          ? insufficientMessage(result.available)
-          : `❌ ${to.displayName} ya tiene el máximo de monedas permitido en la cartera.`;
+        let message: string;
+        switch (result.reason) {
+          case 'insufficient': message = insufficientMessage(result.available, guildId); break;
+          case 'receiver_full': message = `❌ ${to.displayName} ya tiene el máximo de monedas permitido en la cartera.`; break;
+          case 'unlinked_from': message = UNLINKED_MESSAGE; break;
+          case 'unlinked_to': message = `❌ ${to.displayName} todavía no vincula su cuenta de Minecraft; sin eso no puede recibir fichas.`; break;
+          case 'offline': message = OFFLINE_MESSAGE; break;
+        }
         await respond(interaction, message, { ephemeral: true });
         return;
       }
@@ -392,7 +452,7 @@ export const economyCommands = [
         .setColor(0x00C3FF)
         .setTitle('💸 Transferencia')
         .setDescription(`**${from.displayName}** le dio **${formatCoins(amount)}** a ${to}.`)
-        .addFields({ name: 'Tu cartera', value: formatCoins(result.fromBalance), inline: true })
+        .addFields({ name: isFichasGuild(guildId) ? '🎟️ Tus fichas' : 'Tu cartera', value: formatCoins(result.fromBalance), inline: true })
         .setTimestamp();
       await respond(interaction, { embeds: [embed] });
     }
@@ -407,6 +467,7 @@ export const economyCommands = [
       ),
 
     async execute(interaction: ChatInputCommandInteraction, bot: DiscordBot) {
+      if (await blockedWithFichas(interaction)) return;
       const robber = interaction.user;
       const target = interaction.options.getUser('usuario', true);
       const guildId = interaction.guildId!;
@@ -459,6 +520,7 @@ export const economyCommands = [
       .setDescription('💋 Trabajo nocturno de alto riesgo y mejor paga (cada 2 horas)'),
 
     async execute(interaction: ChatInputCommandInteraction, bot: DiscordBot) {
+      if (await blockedWithFichas(interaction)) return;
       const guildId = interaction.guildId!;
       const userId = interaction.user.id;
 
@@ -526,6 +588,12 @@ export const economyCommands = [
       const limit = interaction.options.getInteger('limite') || 10;
       await interaction.deferReply();
 
+      if (isFichasGuild(interaction.guildId)) {
+        const board = await fichasLeaderboard(interaction.guildId!, limit);
+        await respond(interaction, typeof board === 'string' ? board : { embeds: [board] });
+        return;
+      }
+
       const top = await topByWealth(interaction.guildId!, limit);
       if (top.length === 0) {
         await respond(interaction, 'Aún no hay nadie con monedas en este servidor. ¡Usa `/daily` para empezar!');
@@ -579,6 +647,16 @@ export const economyCommands = [
       }
 
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      if (isFichasGuild(guildId)) {
+        const link = await getLink(guildId, target.id);
+        if (!link) {
+          await respond(interaction, `❌ ${target} no ha vinculado su cuenta de Minecraft, así que no se le pueden dar fichas.`);
+          return;
+        }
+        const delivery = await queueCredit(guildId, target.id, link.uuid, amount, `Regalo de un admin (${interaction.user.username})`);
+        await respond(interaction, `✅ Le diste ${formatCoins(amount)} a ${target}. ${delivery.status === 'paid' ? `Ahora tiene ${formatCoins(delivery.balance)}.` : 'Le llegan en cuanto el servidor de Minecraft conteste.'}`);
+        return;
+      }
       await ensureAccount(await resolveGuild(interaction), target);
       const balance = await economyTask(guildId, target.id, () => adminAddCoins(guildId, target.id, amount));
       await respond(interaction, `✅ Le diste ${formatCoins(amount)} a ${target}. Su cartera ahora tiene ${formatCoins(balance)}.`);
@@ -612,6 +690,10 @@ export const economyCommands = [
       }
 
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      if (isFichasGuild(guildId)) {
+        await respond(interaction, await removeFichas(guildId, target, request, interaction.user.username));
+        return;
+      }
       const account = await getAccount(guildId, target.id);
       if (!account) {
         await respond(interaction, `❌ ${target} todavía no tiene cuenta en la economía.`);
@@ -639,6 +721,11 @@ export const economyCommands = [
       const target = interaction.options.getUser('usuario', true);
       const guildId = interaction.guildId!;
 
+      if (isFichasGuild(guildId)) {
+        await respond(interaction, '🎟️ Aquí el saldo vive en el servidor de Minecraft. Para dejar a alguien en 0 usa `/remove-money` con la cantidad `todo`.', { ephemeral: true });
+        return;
+      }
+
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const account = await getAccount(guildId, target.id);
       if (!account) {
@@ -657,6 +744,10 @@ export const economyCommands = [
 
     async execute(interaction: ChatInputCommandInteraction, bot: DiscordBot) {
       await interaction.deferReply();
+      if (isFichasGuild(interaction.guildId)) {
+        await respond(interaction, { embeds: [await fichasStatsEmbed(interaction.guildId!)] });
+        return;
+      }
       const stats = await economyStats(interaction.guildId!);
 
       if (stats.accounts === 0) {
@@ -716,6 +807,23 @@ export const economyCommands = [
         return;
       }
 
+      if (isFichasGuild(guildId)) {
+        let given = 0;
+        let unlinked = 0;
+        for (const member of recipients) {
+          const link = await getLink(guildId, member.id);
+          if (!link) {
+            unlinked++;
+            continue;
+          }
+          await queueCredit(guildId, member.id, link.uuid, amount, `Regalo de un admin (${interaction.user.username})`);
+          given++;
+        }
+        const skipped = unlinked > 0 ? ` ${unlinked} sin cuenta vinculada se quedaron sin nada.` : '';
+        await respond(interaction, `✅ Le diste ${formatCoins(amount)} a ${given.toLocaleString('es-MX')} ${given === 1 ? 'persona' : 'personas'} con el rol ${role.name}.${skipped}`);
+        return;
+      }
+
       for (const member of recipients) {
         await ensureAccount(guild, member.user);
       }
@@ -726,3 +834,49 @@ export const economyCommands = [
   }
 ];
 
+// ===== Fichas: administración =====
+
+/** /remove-money con Fichas: le cobra en el servidor lo pedido (o todo lo que tenga, si es menos). */
+async function removeFichas(guildId: string, target: User, request: AmountRequest, adminName: string): Promise<string> {
+  const link = await getLink(guildId, target.id);
+  if (!link) return `❌ ${target} no ha vinculado su cuenta de Minecraft.`;
+  try {
+    const balance = await bankBalance(link.uuid);
+    if (balance === null) return '❌ El servidor no encuentra a ese jugador.';
+    const amount = Math.min(request.all ? balance : request.amount, balance);
+    if (amount <= 0) return `❌ ${target} no tiene fichas.`;
+    const hold = await economyTask(guildId, target.id, () => holdFichas(guildId, target.id, link.uuid, amount, `Quitado por un admin (${adminName})`));
+    if (!hold.ok) {
+      if (hold.reason === 'insufficient') return `❌ Su saldo cambió mientras tanto: ahora tiene ${formatCoins(hold.balance)}. Vuelve a intentarlo.`;
+      if (hold.reason === 'offline') return OFFLINE_MESSAGE;
+      return '❌ El servidor no encuentra a ese jugador.';
+    }
+    await settleHolds([hold.holdId], []);
+    return `✅ Le quitaste ${formatCoins(amount)} a ${target}. Ahora tiene ${formatCoins(hold.balance)}.`;
+  } catch (error) {
+    if (error instanceof ServerOfflineError) return OFFLINE_MESSAGE;
+    throw error;
+  }
+}
+
+async function fichasStatsEmbed(guildId: string): Promise<EmbedBuilder> {
+  const [links, pending, pool, top] = await Promise.all([
+    countLinks(guildId),
+    pendingTotals(guildId),
+    bankPool().catch(() => null),
+    bankTop(3).catch(() => null),
+  ]);
+  const embed = new EmbedBuilder()
+    .setColor(0x2ECC71)
+    .setTitle('📊 Fichas del servidor')
+    .addFields(
+      { name: '🔗 Cuentas vinculadas', value: links.toLocaleString('es-MX'), inline: true },
+      { name: '🎰 Pozo del casino', value: pool === null ? '🔌 Servidor apagado' : formatCoins(pool), inline: true },
+      { name: '⏳ Pagos por entregar', value: pending.count > 0 ? `${pending.count.toLocaleString('es-MX')} (${formatCoins(pending.amount)})` : 'Ninguno', inline: true },
+    )
+    .setTimestamp();
+  if (top && top.length > 0) {
+    embed.addFields({ name: '🏆 Los que más tienen', value: top.map((row, i) => `${['🥇', '🥈', '🥉'][i]} ${row.nombre} — ${formatCoins(row.saldo)}`).join('\n') });
+  }
+  return embed;
+}

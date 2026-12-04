@@ -13,7 +13,7 @@ import { DiscordBot } from '../index';
 import {
   AMOUNT_HINT,
   AmountRequest,
-  BetResult,
+  BetFailure,
   MAX_COINS,
   economyTask,
   ensureAccount,
@@ -24,6 +24,7 @@ import {
   SettleError,
   settleBet,
 } from '../services/economy';
+import { FICHAS_RULES, OFFLINE_MESSAGE, UNLINKED_MESSAGE, bankPool, isFichasGuild } from '../services/fichas';
 import { resolveGuild, respond } from '../utils/interactions';
 
 // ===== Blackjack =====
@@ -80,10 +81,22 @@ export const slotSymbols = [
   { symbol: '💎', triple: 15, pair: 2 },
 ];
 
+// Con Fichas hay un sexto símbolo: tres 7 pagan x10 y además se llevan el pozo.
+// Retorno esperado ≈ 95 % sin contar el pozo (que se llena con 2 de cada 100 fichas apostadas).
+export const SLOT_SEVEN = '7️⃣';
+export const fichasSlotSymbols = [
+  { symbol: '🍒', triple: 5, pair: 1 },
+  { symbol: '🍋', triple: 8, pair: 1 },
+  { symbol: '🔔', triple: 12, pair: 1 },
+  { symbol: '⭐', triple: 15, pair: 1.5 },
+  { symbol: '💎', triple: 20, pair: 2 },
+  { symbol: SLOT_SEVEN, triple: 10, pair: 2.5 },
+];
+
 type SlotSymbol = typeof slotSymbols[number];
 
-function spinSlot(): SlotSymbol {
-  return slotSymbols[Math.floor(Math.random() * slotSymbols.length)];
+function spinSlot(table: readonly SlotSymbol[]): SlotSymbol {
+  return table[Math.floor(Math.random() * table.length)];
 }
 
 export function slotsMultiplier(reels: SlotSymbol[]): { multiplier: number; kind: 'triple' | 'pair' | 'none'; symbol?: SlotSymbol } {
@@ -123,15 +136,43 @@ export function roulettePayoutMultiplier(bet: RouletteBet, winning: number): num
   }
 }
 
-function betFailureMessage(result: Extract<BetResult<unknown>, { ok: false }>): string {
-  if (result.reason === 'min') {
-    return `❌ Necesitas al menos ${formatCoins(result.min ?? 1)} en la cartera para jugar esto.`;
+function betFailureMessage(result: BetFailure, guildId: string): string {
+  const fichas = isFichasGuild(guildId);
+  switch (result.reason) {
+    case 'unlinked':
+      return UNLINKED_MESSAGE;
+    case 'offline':
+      return OFFLINE_MESSAGE;
+    case 'max':
+      return `❌ Lo máximo por apuesta es ${formatCoins(result.max ?? FICHAS_RULES.maxBet)}, para que nadie pierda todo de un jalón.`;
+    case 'min':
+      return fichas
+        ? `❌ Aquí hay que apostar al menos ${formatCoins(result.min ?? 1)}.`
+        : `❌ Necesitas al menos ${formatCoins(result.min ?? 1)} en la cartera para jugar esto.`;
   }
   if (result.reason === 'empty' || result.available <= 0) {
-    return '❌ No tienes monedas en la cartera. Usa `/daily` o `/work` para conseguir algunas.';
+    return fichas
+      ? '❌ No tienes fichas. Consíguelas con `/daily`, `/work`, las misiones del servidor o jugando en él.'
+      : '❌ No tienes monedas en la cartera. Usa `/daily` o `/work` para conseguir algunas.';
   }
-  return `❌ No te alcanza: en la cartera tienes ${formatCoins(result.available)}.`;
+  return fichas
+    ? `❌ No te alcanza: tienes ${formatCoins(result.available)}.`
+    : `❌ No te alcanza: en la cartera tienes ${formatCoins(result.available)}.`;
 }
+
+// El saldo al terminar. Con Fichas puede no saberse todavía: el premio quedó apuntado y llega solo.
+function walletField(guildId: string, balance: number | null) {
+  if (isFichasGuild(guildId)) {
+    return {
+      name: '🎟️ Tus fichas',
+      value: balance === null ? '⏳ Tu premio llega en cuanto el servidor de Minecraft conteste.' : formatCoins(balance),
+      inline: true,
+    };
+  }
+  return { name: '💵 Cartera', value: formatCoins(balance ?? 0), inline: true };
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function signed(n: number): string {
   return `${n > 0 ? '+' : n < 0 ? '−' : ''}${formatCoins(Math.abs(n))}`;
@@ -171,7 +212,7 @@ export const gamblingCommands = [
       // La apuesta se retiene al empezar, así no se puede gastar en otra cosa durante la partida
       const hold = await economyTask(guildId, userId, () => holdBet(guildId, userId, request));
       if (!hold.ok) {
-        await respond(interaction, betFailureMessage(hold), { ephemeral: true });
+        await respond(interaction, betFailureMessage(hold, guildId), { ephemeral: true });
         return;
       }
       const bet = hold.bet;
@@ -289,7 +330,7 @@ export const gamblingCommands = [
         if (timedOut) result = `⏰ Se acabó el tiempo y te plantaste automáticamente.\n${result}`;
 
         settled = true;
-        const balance = await settleWithRetry(guildId, userId, bet, payout, hold.holdId);
+        const settlement = await settleWithRetry(guildId, userId, bet, payout, hold.holdId);
         const net = payout - bet;
 
         const finalEmbed = new EmbedBuilder()
@@ -301,20 +342,20 @@ export const gamblingCommands = [
             { name: 'Resultado', value: result, inline: false },
             { name: 'Apuesta', value: formatCoins(bet), inline: true },
             { name: 'Ganancia/pérdida', value: signed(net), inline: true },
-            {
-              name: '💵 Cartera',
-              value: balance === null
-                ? `⚠️ No pude registrar el resultado en tu saldo. Avisa a un admin (apuesta ${formatCoins(bet)}, pago ${formatCoins(payout)}).`
-                : formatCoins(balance),
-              inline: true,
-            }
+            settlement.ok
+              ? walletField(guildId, settlement.balance)
+              : {
+                name: isFichasGuild(guildId) ? '🎟️ Tus fichas' : '💵 Cartera',
+                value: `⚠️ No pude registrar el resultado en tu saldo. Avisa a un admin (apuesta ${formatCoins(bet)}, pago ${formatCoins(payout)}).`,
+                inline: true,
+              }
           );
 
         await interaction.editReply({ embeds: [finalEmbed], components: [] });
       } finally {
         // Si algo falló antes de pagar (p. ej. Discord no respondió), devolvemos la apuesta
         if (!settled) {
-          await settleWithRetry(guildId, userId, bet, bet, hold.holdId);
+          await settleWithRetry(guildId, userId, bet, bet, hold.holdId, true);
         }
       }
     }
@@ -334,35 +375,62 @@ export const gamblingCommands = [
       }
 
       const { guildId, userId } = await startBet(interaction);
+      const fichas = isFichasGuild(guildId);
+      const table = fichas ? fichasSlotSymbols : slotSymbols;
       const result = await economyTask(guildId, userId, () => playInstantBet(guildId, userId, { all: false, amount }, (bet) => {
-        const reels = [spinSlot(), spinSlot(), spinSlot()];
+        const reels = [spinSlot(table), spinSlot(table), spinSlot(table)];
         const outcome = slotsMultiplier(reels);
-        return { payout: Math.floor(bet * outcome.multiplier), info: { reels, outcome } };
-      }));
+        const jackpot = fichas && outcome.kind === 'triple' && outcome.symbol?.symbol === SLOT_SEVEN;
+        return { payout: Math.floor(bet * outcome.multiplier), info: { reels, outcome }, jackpot };
+      }, 1, 'Tragamonedas'));
 
       if (!result.ok) {
-        await respond(interaction, betFailureMessage(result), { ephemeral: true });
+        await respond(interaction, betFailureMessage(result, guildId), { ephemeral: true });
         return;
       }
 
       const { reels, outcome } = result.info;
+
+      // Los rodillos paran uno por uno (el resultado ya está decidido y pagado)
+      const shown = ['❔', '❔', '❔'];
+      for (let i = 0; i < reels.length; i++) {
+        await interaction.editReply({
+          embeds: [new EmbedBuilder().setTitle('🎰 Tragamonedas').setDescription(`**[ ${shown.join(' | ')} ]**\nGirando…`).setColor(0x95A5A6)],
+        }).catch(() => undefined);
+        await sleep(900);
+        shown[i] = reels[i].symbol;
+      }
+
       let text: string;
-      if (outcome.kind === 'triple') text = `🎉 ¡TRIPLE ${outcome.symbol!.symbol}! Pago x${outcome.multiplier}.`;
+      if (result.pool !== undefined) {
+        const poolText = result.pool === null
+          ? 'El pozo te llega en cuanto el servidor de Minecraft conteste.'
+          : result.pool > 0 ? `¡Y te llevas el pozo: **+${formatCoins(result.pool)}**!` : 'El pozo estaba vacío esta vez.';
+        text = `🎰🎉 ¡¡TRES ${SLOT_SEVEN}!! Pago x${outcome.multiplier}. ${poolText}`;
+      } else if (outcome.kind === 'triple') text = `🎉 ¡TRIPLE ${outcome.symbol!.symbol}! Pago x${outcome.multiplier}.`;
       else if (outcome.kind === 'pair' && outcome.multiplier > 1) text = `✨ ¡Par de ${outcome.symbol!.symbol}! Pago x${outcome.multiplier}.`;
       else if (outcome.kind === 'pair') text = `😌 Par de ${outcome.symbol!.symbol}: recuperas tu apuesta.`;
       else text = '💥 Sin suerte esta vez.';
 
+      let footer = 'Triples: 🍒x3 🍋x5 🔔x8 ⭐x10 💎x15 · Pares: ⭐x1.5 💎x2, los demás devuelven la apuesta';
+      if (fichas) {
+        footer = `Triples: 🍒x5 🍋x8 🔔x12 ⭐x15 💎x20 · ${SLOT_SEVEN}${SLOT_SEVEN}${SLOT_SEVEN} x10 + el pozo · Pares: ⭐x1.5 💎x2 ${SLOT_SEVEN}x2.5, los demás devuelven la apuesta`;
+        const pool = await bankPool().catch(() => null);
+        if (pool !== null) footer = `Pozo ahora: ${formatCoins(pool)} · ${footer}`;
+      }
+
+      const won = result.net + (result.pool ?? 0);
       const embed = new EmbedBuilder()
         .setTitle('🎰 Tragamonedas')
         .setDescription(`**[ ${reels.map(r => r.symbol).join(' | ')} ]**`)
         .addFields(
           { name: 'Resultado', value: text, inline: false },
           { name: 'Apuesta', value: formatCoins(result.bet), inline: true },
-          { name: 'Ganancia/pérdida', value: signed(result.net), inline: true },
-          { name: '💵 Cartera', value: formatCoins(result.balance), inline: true }
+          { name: 'Ganancia/pérdida', value: signed(won), inline: true },
+          walletField(guildId, result.balance)
         )
-        .setFooter({ text: 'Triples: 🍒x3 🍋x5 🔔x8 ⭐x10 💎x15 · Pares: ⭐x1.5 💎x2, los demás devuelven la apuesta' })
-        .setColor(result.net > 0 ? 0x27AE60 : result.net < 0 ? 0xE74C3C : 0xF39C12);
+        .setFooter({ text: footer })
+        .setColor(won > 0 ? 0x27AE60 : won < 0 ? 0xE74C3C : 0xF39C12);
       await respond(interaction, { embeds: [embed] });
     }
   },
@@ -396,10 +464,10 @@ export const gamblingCommands = [
       const result = await economyTask(guildId, userId, () => playInstantBet(guildId, userId, { all: false, amount }, (bet) => {
         const winning = Math.floor(Math.random() * 37); // 0-36
         return { payout: bet * roulettePayoutMultiplier(betType, winning), info: { winning } };
-      }));
+      }, 1, 'Ruleta'));
 
       if (!result.ok) {
-        await respond(interaction, betFailureMessage(result), { ephemeral: true });
+        await respond(interaction, betFailureMessage(result, guildId), { ephemeral: true });
         return;
       }
 
@@ -415,7 +483,7 @@ export const gamblingCommands = [
           { name: 'Tu apuesta', value: `${formatCoins(result.bet)} ${betLabel}`, inline: true },
           { name: 'Resultado', value: won ? '🎉 ¡Ganaste!' : '💥 Perdiste', inline: true },
           { name: 'Ganancia/pérdida', value: signed(result.net), inline: true },
-          { name: '💵 Cartera', value: formatCoins(result.balance), inline: true }
+          walletField(guildId, result.balance)
         )
         .setColor(won ? 0x27AE60 : 0xE74C3C);
       await respond(interaction, { embeds: [embed] });
@@ -456,10 +524,10 @@ export const gamblingCommands = [
       const result = await economyTask(guildId, userId, () => playInstantBet(guildId, userId, { all: false, amount }, (bet) => {
         const roll = Math.floor(Math.random() * 6) + 1;
         return { payout: roll === 6 ? bet * 6 : 0, info: { roll } };
-      }));
+      }, 1, 'Dado'));
 
       if (!result.ok) {
-        await respond(interaction, betFailureMessage(result), { ephemeral: true });
+        await respond(interaction, betFailureMessage(result, guildId), { ephemeral: true });
         return;
       }
 
@@ -471,7 +539,7 @@ export const gamblingCommands = [
           { name: 'Apuesta', value: formatCoins(result.bet), inline: true },
           { name: 'Resultado', value: won ? '🎉 ¡Salió 6! Ganaste' : '💥 No salió 6. Perdiste', inline: true },
           { name: 'Ganancia/pérdida', value: signed(result.net), inline: true },
-          { name: '💵 Cartera', value: formatCoins(result.balance), inline: true }
+          walletField(guildId, result.balance)
         )
         .setColor(won ? 0x27AE60 : 0xE74C3C);
       await respond(interaction, { embeds: [embed] });
@@ -481,7 +549,7 @@ export const gamblingCommands = [
   {
     data: new SlashCommandBuilder()
       .setName('ruleta-rusa')
-      .setDescription('💥 Apuestas TODA tu cartera: con más cámaras es más seguro, pero ganas menos')
+      .setDescription('💥 Apuestas todo lo que traes (con Fichas, hasta 500): más cámaras es más seguro, pero ganas menos')
       .addIntegerOption(option =>
         option.setName('camaras')
           .setDescription('Cámaras del revólver (2 a 12, por defecto 6). Con 2 cámaras duplicas.')
@@ -495,7 +563,9 @@ export const gamblingCommands = [
       const minBet = 100;
 
       const { guildId, userId } = await startBet(interaction);
-      // Juego justo: sobrevives con probabilidad (c-1)/c y ganas 1/(c-1) de lo apostado
+      const fichas = isFichasGuild(guildId);
+      // Juego justo: sobrevives con probabilidad (c-1)/c y ganas 1/(c-1) de lo apostado.
+      // Con Fichas se apuesta todo hasta el máximo por apuesta (500).
       const result = await economyTask(guildId, userId, () => playInstantBet(guildId, userId, { all: true }, (bet) => {
         const bulletChamber = Math.floor(Math.random() * chambers) + 1;
         const firedChamber = Math.floor(Math.random() * chambers) + 1;
@@ -504,12 +574,12 @@ export const gamblingCommands = [
           payout: survived ? bet + Math.floor(bet / (chambers - 1)) : 0,
           info: { survived, bulletChamber, firedChamber },
         };
-      }, minBet));
+      }, minBet, 'Ruleta rusa'));
 
       if (!result.ok) {
         const message = result.reason === 'min' || result.reason === 'empty'
-          ? `❌ Necesitas al menos ${formatCoins(minBet)} en la cartera para jugar a la ruleta rusa.`
-          : betFailureMessage(result);
+          ? `❌ Necesitas al menos ${formatCoins(minBet)}${fichas ? '' : ' en la cartera'} para jugar a la ruleta rusa.`
+          : betFailureMessage(result, guildId);
         await respond(interaction, message, { ephemeral: true });
         return;
       }
@@ -517,19 +587,19 @@ export const gamblingCommands = [
       const { survived, bulletChamber, firedChamber } = result.info;
       const text = survived
         ? `🎉 ¡SOBREVIVISTE! La bala estaba en la cámara ${bulletChamber} y se disparó la ${firedChamber}.`
-        : `💥 ¡BANG! La bala estaba justo en la cámara ${bulletChamber}. Perdiste todo lo de tu cartera.`;
+        : `💥 ¡BANG! La bala estaba justo en la cámara ${bulletChamber}. Perdiste ${fichas ? 'lo que apostaste' : 'todo lo de tu cartera'}.`;
 
       const embed = new EmbedBuilder()
         .setTitle('💥 Ruleta rusa')
         .setDescription(`Revólver de ${chambers} cámaras con 1 bala`)
         .addFields(
-          { name: 'Apostaste (toda tu cartera)', value: formatCoins(result.bet), inline: true },
+          { name: fichas ? 'Apostaste' : 'Apostaste (toda tu cartera)', value: formatCoins(result.bet), inline: true },
           { name: 'Probabilidad de sobrevivir', value: `${(((chambers - 1) / chambers) * 100).toFixed(1)} %`, inline: true },
           { name: 'Resultado', value: text, inline: false },
           { name: 'Ganancia/pérdida', value: signed(result.net), inline: true },
-          { name: '💵 Cartera', value: formatCoins(result.balance), inline: true }
+          walletField(guildId, result.balance)
         )
-        .setFooter({ text: 'Tip: lo que tienes en el banco no se apuesta.' })
+        .setFooter({ text: fichas ? `Con Fichas se apuesta todo lo que traes, hasta ${formatCoins(FICHAS_RULES.maxBet)} por partida.` : 'Tip: lo que tienes en el banco no se apuesta.' })
         .setColor(survived ? 0x27AE60 : 0xE74C3C);
       await respond(interaction, { embeds: [embed] });
     }
@@ -538,10 +608,19 @@ export const gamblingCommands = [
 
 // Paga el resultado de una apuesta retenida. Reintenta una vez, pero solo si es seguro que el primer
 // intento no guardó nada (SettleError.safeToRetry); ante la duda no reintenta, para no pagar dos veces.
-async function settleWithRetry(guildId: string, userId: string, bet: number, payout: number, holdId: string): Promise<number | null> {
+// balance null (solo con Fichas) = el pago quedó apuntado y llega en cuanto el servidor conteste.
+async function settleWithRetry(
+  guildId: string,
+  userId: string,
+  bet: number,
+  payout: number,
+  holdId: string,
+  refund = false
+): Promise<{ ok: true; balance: number | null } | { ok: false }> {
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      return await economyTask(guildId, userId, () => settleBet(guildId, userId, bet, payout, holdId));
+      const balance = await economyTask(guildId, userId, () => settleBet(guildId, userId, bet, payout, holdId, { refund, game: 'Blackjack' }));
+      return { ok: true, balance };
     } catch (error) {
       const retry = attempt < 2 && error instanceof SettleError && error.safeToRetry;
       console.error(
@@ -549,8 +628,8 @@ async function settleWithRetry(guildId: string, userId: string, bet: number, pay
         error
       );
       if (!retry) break;
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      await sleep(1000);
     }
   }
-  return null;
+  return { ok: false };
 }

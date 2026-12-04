@@ -16,6 +16,7 @@ import { moderationCommands } from './moderation';
 import { antiraidCommands } from './antiraid';
 import { prestigeCommands } from './prestige';
 import { gamblingCommands } from './gambling';
+import { fichasCommands } from './fichas';
 import { bienvenidaCommands } from './bienvenida';
 import { preguntaDelDiaCommands } from './preguntaDelDia';
 import { anuncioCommands } from './anuncios';
@@ -39,6 +40,9 @@ export interface BotCommand {
 }
 
 const isDevelopment = process.env.NODE_ENV === 'development';
+
+// Comandos de Fichas que mueven fichas: con la economía apagada desde el panel solo avisan
+const FICHAS_MONEY_COMMANDS = new Set(['coinflip', 'loteria', 'tienda-juego', 'comprar-juego']);
 
 // Servidores donde registrar los comandos al instante mientras desarrollas (IDs separados por comas).
 // Los comandos globales pueden tardar en aparecer; los de servidor salen al momento.
@@ -74,6 +78,8 @@ export async function setupCommands(bot: DiscordBot) {
     ...prestigeCommands,
     ...requireEconomy(gamblingCommands),
     ...requireEconomy(tiendaCommands),
+    ...requireEconomy(fichasCommands.filter(command => FICHAS_MONEY_COMMANDS.has(command.data.name))),
+    ...fichasCommands.filter(command => !FICHAS_MONEY_COMMANDS.has(command.data.name)),
     ...bienvenidaCommands,
     ...preguntaDelDiaCommands,
     ...anuncioCommands,

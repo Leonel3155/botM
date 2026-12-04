@@ -7,6 +7,7 @@ import {
 import { SHOP_LIMITS } from '@shared/api';
 import type { DiscordBot } from '../index';
 import { formatCoins } from '../services/economy';
+import { isFichasGuild } from '../services/fichas';
 import { buyShopItem, getInventory, itemLabel, listShopItems } from '../services/shop';
 import { truncate } from '../services/channels';
 import { resolveGuild, respond } from '../utils/interactions';
@@ -39,7 +40,9 @@ export const tiendaCommands = [
         return;
       }
 
-      embed.setDescription('Compra con `/comprar` y revisa lo tuyo con `/inventario`. Se paga con lo que traes en la cartera.');
+      embed.setDescription(isFichasGuild(interaction.guildId)
+        ? 'Compra con `/comprar` y revisa lo tuyo con `/inventario`. Se paga con tus fichas del servidor de Minecraft; lo que llega dentro del juego está en `/tienda-juego`.'
+        : 'Compra con `/comprar` y revisa lo tuyo con `/inventario`. Se paga con lo que traes en la cartera.');
       for (const item of items.slice(0, 25)) {
         const lines = [`**${formatCoins(item.price)}**`];
         if (item.description) lines.push(item.description);
@@ -100,7 +103,9 @@ export const tiendaCommands = [
         let message: string;
         switch (result.reason) {
           case 'insufficient':
-            message = `💸 No te alcanza: cuesta **${formatCoins(item.price * result.quantity)}** y traes **${formatCoins(result.available)}** en la cartera. Si tienes en el banco, sácalo con \`/withdraw\`.`;
+            message = isFichasGuild(guild.id)
+              ? `💸 No te alcanza: cuesta **${formatCoins(item.price * result.quantity)}** y tienes **${formatCoins(result.available)}**.`
+              : `💸 No te alcanza: cuesta **${formatCoins(item.price * result.quantity)}** y traes **${formatCoins(result.available)}** en la cartera. Si tienes en el banco, sácalo con \`/withdraw\`.`;
             break;
           case 'has_role':
             message = `Ya tienes el rol de **${item.name}**, no hace falta comprarlo otra vez. 😉`;
@@ -134,7 +139,7 @@ export const tiendaCommands = [
         )
         .addFields(
           { name: 'Pagaste', value: formatCoins(bought.price * result.quantity), inline: true },
-          { name: 'Tu cartera', value: formatCoins(result.balance), inline: true },
+          { name: isFichasGuild(interaction.guildId) ? '🎟️ Tus fichas' : 'Tu cartera', value: formatCoins(result.balance), inline: true },
         )
         .setTimestamp();
       const stock = stockText(bought.stock);
