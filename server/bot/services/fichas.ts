@@ -375,8 +375,9 @@ export async function bankShop(): Promise<ShopEntry[]> {
     : [];
 }
 
+// delivered: true = ya está en su inventario; false = le espera en /entregas dentro del juego
 export type BuyResult =
-  | { ok: true; balance: number }
+  | { ok: true; balance: number; delivered?: boolean }
   | { ok: false; reason: 'insufficient'; balance: number }
   | { ok: false; reason: 'invalid_item' | 'no_account' };
 
@@ -386,8 +387,10 @@ export async function bankBuy(uuid: string, itemId: string, opId: string): Promi
   const reply = await call(`fichasbot comprar ${uuid} ${itemId} ${opId}`);
   switch (reply.status) {
     case 'OK':
-    case 'REPETIDO':
-      return { ok: true, balance: toInt(reply.args[0]) };
+    case 'REPETIDO': {
+      const where = reply.args[1]?.toUpperCase();
+      return { ok: true, balance: toInt(reply.args[0]), delivered: where === 'ENTREGADO' ? true : where === 'PENDIENTE' ? false : undefined };
+    }
     case 'SIN_SALDO':
       return { ok: false, reason: 'insufficient', balance: toInt(reply.args[0]) };
     case 'ITEM_INVALIDO':
@@ -597,7 +600,8 @@ export async function deliverQueued(opId: string): Promise<QueuedCredit> {
       .set({ attempts: sql`${fichasOutbox.attempts} + 1`, lastError: (error as Error).message.slice(0, 200) })
       .where(eq(fichasOutbox.opId, row.opId))
       .catch(() => undefined);
-    if (!(error instanceof ServerOfflineError)) console.error(`[FICHAS] No pude entregar ${row.opId}:`, error);
+    // Solo la primera vez: después queda en last_error y se reintenta cada minuto sin llenar la consola
+    if (!(error instanceof ServerOfflineError) && row.attempts === 0) console.error(`[FICHAS] No pude entregar ${row.opId}:`, error);
     return { status: 'queued' };
   }
 }
@@ -775,6 +779,7 @@ export async function refundHold(holdId: string): Promise<QueuedCredit | null> {
 }
 
 let resolving = false;
+const reportedHolds = new Set<string>();
 
 /**
  * Revisa las retenciones abandonadas: las de antes de arrancar (BotM se apagó a medias) y las que quedaron
@@ -821,7 +826,11 @@ async function resolveHold(holdId: string): Promise<'refunded' | 'dropped' | 'go
     }
   } catch (error) {
     if (error instanceof ServerOfflineError) return 'offline';
-    console.error(`[FICHAS] No pude revisar la retención ${holdId}:`, error);
+    // Se reintenta cada minuto; el aviso sale una vez por retención para no llenar la consola
+    if (!reportedHolds.has(holdId)) {
+      reportedHolds.add(holdId);
+      console.error(`[FICHAS] No pude revisar la retención ${holdId} (${amount} fichas de ${hold.userId}); se reintenta sola:`, error);
+    }
     return 'failed';
   }
   const delivery = await refundHold(holdId);

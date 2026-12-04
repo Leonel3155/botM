@@ -507,7 +507,11 @@ export const fichasCommands = [
       const embed = new EmbedBuilder()
         .setColor(0x4CAF50)
         .setTitle('🛍️ ¡Compra hecha!')
-        .setDescription(`Compraste **${item.nombre}** por ${formatCoins(item.precio)}.\nTe llega dentro del juego: si estás conectado y tienes espacio, ya está en tu inventario; si no, al entrar usa \`/entregas\`.`)
+        .setDescription(`Compraste **${item.nombre}** por ${formatCoins(item.precio)}.\n${result.delivered === true
+          ? 'Ya está en tu inventario.'
+          : result.delivered === false
+            ? 'Te espera dentro del juego: al entrar (y con espacio en el inventario) usa `/entregas`.'
+            : 'Te llega dentro del juego: si estás conectado y tienes espacio, ya está en tu inventario; si no, al entrar usa `/entregas`.'}`)
         .addFields({ name: '🎟️ Tus fichas', value: formatCoins(result.balance), inline: true })
         .setTimestamp();
       await respond(interaction, { embeds: [embed] });
