@@ -42,6 +42,8 @@ export class EmbeddedDatabase {
   private resolveReady!: (pg: PGlite) => void;
   private rejectReady!: (error: unknown) => void;
   private folder: OpenedDataFolder | null = null;
+  /** Carpeta de la base, desde que se eligió al abrirla. */
+  private dir: string | null = null;
   private opening: Promise<void> | null = null;
   private closing = false;
   private closed: Promise<void> | null = null;
@@ -140,6 +142,28 @@ export class EmbeddedDatabase {
     });
   }
 
+  // ----- Respaldo ------------------------------------------------------------------------------
+
+  /** Carpeta de la base (null hasta que open() la elige). */
+  get dataDir(): string | null {
+    return this.dir;
+  }
+
+  /**
+   * Copia completa de la base, comprimida (tar.gz), hecha por la misma PGlite. Espera su turno detrás de lo
+   * que ya estaba en curso y no deja entrar consultas ni transacciones mientras copia, así que sale entera
+   * aunque el bot y el panel la estén usando (copiar la carpeta a mano con BotM abierto puede dañar la copia).
+   */
+  async dump(): Promise<Blob> {
+    const pg = await this.database('Respaldo');
+    // Lo guardado pasa a los archivos de la base: la copia abre sin tener que rehacer casi nada
+    await pg.exec('CHECKPOINT');
+    this.check('Respaldo');
+    // En PGlite 0.4 las consultas sueltas y las transacciones esperan este mismo turno; dumpDataDir no lo
+    // toma por su cuenta, así que dentro de él nada escribe mientras se copia
+    return pg._runExclusiveTransaction(() => pg.dumpDataDir('gzip'));
+  }
+
   // ----- Abrir y cerrar ------------------------------------------------------------------------
 
   /** Elige la carpeta, toma el candado, abre la base y crea o pone al día las tablas. */
@@ -162,6 +186,7 @@ export class EmbeddedDatabase {
     }
 
     console.log(`📁 Carpeta de la base de datos: ${choice.dir}`);
+    this.dir = choice.dir;
     if (choice.source === 'local') {
       console.log(
         `   (Tu proyecto está dentro de ${choice.syncedBy}: la base se guarda en esta carpeta de tu usuario, fuera de la ` +

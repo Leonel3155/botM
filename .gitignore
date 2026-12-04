@@ -10,5 +10,7 @@ dist/
 server/public/
 # Base de datos integrada de BotM (carpeta "data" del proyecto) y su candado
 /data/
+# Respaldos diarios de esa base (server/databaseBackup.ts)
+/respaldos/
 botm.lock
 botm.lock.*

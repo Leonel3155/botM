@@ -12,6 +12,7 @@ import { reminderTick } from './services/reminders';
 import { voiceXpTick } from './services/voiceXp';
 import { minecraftTick } from './services/minecraft';
 import { fichasTick } from './services/fichasCasino';
+import { databaseBackupTick } from '../databaseBackup';
 
 const SUBREDDIT_REGEX = new RegExp(CONTENT_FEED_LIMITS.subredditPattern);
 // Tiempo máximo de un turno de un feed (descarga incluida) antes de pasar al siguiente
@@ -57,6 +58,8 @@ export class ContentScheduler {
       minecraftTick(client),
       // Fichas: pagos pendientes, fichas retenidas y el cierre del domingo
       fichasTick(client),
+      // Respaldo diario de la base integrada (no depende de Discord)
+      databaseBackupTick(),
     ]);
   }
 
