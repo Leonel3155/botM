@@ -159,6 +159,16 @@ export async function initDatabase(): Promise<void> {
   if (embedded) await embedded.open(schema);
 }
 
+/** Copia comprimida (tar.gz) de la base integrada, hecha sin cerrarla (ver embeddedDb.ts). null con DATABASE_URL. */
+export async function dumpEmbeddedDatabase(): Promise<Blob | null> {
+  return embedded ? embedded.dump() : null;
+}
+
+/** Carpeta de la base integrada, una vez abierta. null con DATABASE_URL o antes de initDatabase(). */
+export function embeddedDataDir(): string | null {
+  return embedded?.dataDir ?? null;
+}
+
 /** Cierra la base integrada limpia (al apagar BotM). Nunca lanza. Con DATABASE_URL no hace nada. */
 export async function closeDatabase(): Promise<void> {
   if (embedded) await embedded.close();

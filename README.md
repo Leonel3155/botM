@@ -186,7 +186,15 @@ BotM guarda los niveles, las monedas y los ajustes en **su propia base de datos*
 
 - **Una sola ventana a la vez.** Solo una copia de BotM puede usar la carpeta. Si abres otra (o otra copia del proyecto que use la misma carpeta), se cierra sola con `❌ BotM ya está abierto en otra ventana…`.
 - **Ciérralo con Ctrl + C** (o cerrando la ventana): BotM termina lo que estaba guardando y cierra la base de datos bien. Lo que ya se guardó no se pierde aunque se cierre de golpe, pero un apagón o un cuelgue de Windows sí pueden dañar la carpeta: por eso conviene tener respaldos.
-- **Respaldos:** cierra BotM y copia la carpeta entera a otro lado (un USB, otra carpeta, o tu OneDrive: una copia que BotM no está usando no corre peligro). Para volver a un respaldo, con BotM cerrado, borra la carpeta y pon la copia en su lugar. **Nunca copies ni reemplaces la carpeta con BotM abierto**, y no borres archivos sueltos de adentro. Borrar la carpeta borra todos los niveles, monedas y ajustes.
+- **Respaldos automáticos:** BotM guarda solo **una copia al día** de su base, a las 4:30 (o en cuanto arranca, si la computadora estaba apagada a esa hora), en la carpeta `respaldos` que queda junto a la de la base, y deja las últimas 7. La hace sin apagarse y la copia sale entera; en la consola sale `💾 Respaldo de la base de datos guardado en …`. Con `RESPALDOS_CARPETA`, `RESPALDOS_DIAS` y `RESPALDOS_HORA` en el `.env` cambias la carpeta (mejor en otro disco o un USB), cuántas guarda y la hora.
+- **Nunca copies ni reemplaces la carpeta de la base con BotM abierto** (esa copia puede salir dañada), y no borres archivos sueltos de adentro. Borrar la carpeta borra todos los niveles, monedas y ajustes. Con BotM cerrado sí puedes copiar la carpeta entera a otro lado.
+- **Volver a un respaldo:** cierra BotM, cámbiale el nombre a la carpeta de la base (por ejemplo de `data` a `data-anterior`) y, en la carpeta del proyecto, ejecuta (con la ruta de tu respaldo y la carpeta de tu base, la de la línea `📁`):
+
+  ```powershell
+  node scripts/restaurar-respaldo.mjs "D:\Respaldos\BotM\botm-2026-12-05_0430.tar.gz" data
+  ```
+
+  Cuando diga `✅ Respaldo restaurado`, vuelve a abrir BotM. Si algo sale mal, borra la carpeta nueva y devuélvele su nombre a la anterior.
 - Ocupa unos 40 MB recién creada y crece poco a poco.
 
 #### Opcional: usar otra base de datos (Neon, PostgreSQL, Supabase…)
@@ -398,6 +406,9 @@ Los ejemplos con todos los valores y comentarios están en [`.env.example`](.env
 | `DISCORD_CLIENT_ID` | Sí | Application ID (Developer Portal → General Information). Se usa para registrar los comandos y para el login del panel. |
 | `DISCORD_CLIENT_SECRET` | Sí | Client Secret (Developer Portal → OAuth2). Lo usa el login del panel. Secreto. |
 | `DATABASE_URL` | No | Déjala vacía para usar la base de datos de BotM (recomendado). Ponla solo para usar otra base PostgreSQL: la connection string de Neon, una instalada en tu computadora, Supabase, Railway… (ver el [paso 3](#3-la-base-de-datos-no-hace-falta-hacer-nada)). Secreta. |
+| `RESPALDOS_CARPETA` | No | Carpeta de los respaldos diarios de la base de BotM (solo sin `DATABASE_URL`). Por defecto, `respaldos` junto a la carpeta de la base. Mejor en otro disco (por ejemplo `D:\Respaldos\BotM`). |
+| `RESPALDOS_DIAS` | No | Cuántos respaldos diarios guardar (los más nuevos). Por defecto 7; `0` apaga los respaldos. |
+| `RESPALDOS_HORA` | No | Hora del respaldo diario, en la hora de la computadora (por defecto `04:30`). Si a esa hora estaba apagada, el respaldo se hace al arrancar. |
 | `DATABASE_DIR` | No | Carpeta de la base de datos de BotM (solo sin `DATABASE_URL`). Por defecto, la carpeta `data` del proyecto; si el proyecto está dentro de OneDrive, Dropbox, Google Drive o iCloud Drive, `%LOCALAPPDATA%\BotM\data` (en Mac y Linux, `~/.local/share/botm/data`), la misma para todas las copias del proyecto que estén en la nube. Una ruta relativa cuenta desde la carpeta del proyecto (BotM deja dentro un `.gitignore` para que la base nunca se suba a GitHub). Escríbela sin comillas. |
 | `AUTO_UPDATE` | No | Con `1`, BotM instala solo las versiones nuevas de GitHub (revisa al arrancar y cada 6 horas) y se reinicia. Sin ella solo avisa en la consola y tú usas `/actualizar ahora`. |
 | `SESSION_SECRET` | Sí | Clave aleatoria para firmar las sesiones del panel. Sin ella el programa no arranca; usa al menos 32 caracteres. |
